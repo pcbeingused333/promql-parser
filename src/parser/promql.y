@@ -175,15 +175,15 @@ expr -> Result<Expr, String>:
 aggregate_expr -> Result<Expr, String>:
                 aggregate_op aggregate_modifier function_call_body
                 {
-                        Expr::new_aggregate_expr($1?.id(), Some($2?), $3?)
+                        Expr::new_aggregate_expr($1?.id(), Some($2?), $3?.0)
                 }
         |       aggregate_op function_call_body aggregate_modifier
                 {
-                        Expr::new_aggregate_expr($1?.id(), Some($3?), $2?)
+                        Expr::new_aggregate_expr($1?.id(), Some($3?), $2?.0)
                 }
         |       aggregate_op function_call_body
                 {
-                        Expr::new_aggregate_expr($1?.id(), None, $2?)
+                        Expr::new_aggregate_expr($1?.id(), None, $2?.0)
                 }
 ;
 
@@ -353,7 +353,18 @@ function_call -> Result<Expr, String>:
                         let name = lexeme_to_string($lexer, &$1)?;
                         match get_function(&name) {
                             None => Err(format!("unknown function with name '{name}'")),
-                            Some(func) => Expr::new_call(func, $2?)
+                            Some(func) => {
+                                let (args, unary_plus) = $2?;
+                                // `+selector` is a unary expression, not a label selector,
+                                // but the AST does not keep the `+` sign.
+                                if unary_plus
+                                        && name == "info"
+                                        && matches!(args.args.get(1).map(|a| a.as_ref()), Some(Expr::VectorSelector(_)))
+                                {
+                                        return Err("expected label selectors only".into());
+                                }
+                                Expr::new_call(func, args)
+                            }
                         }
                 }
         |       at_modifier_preprocessors function_call_body
@@ -361,19 +372,29 @@ function_call -> Result<Expr, String>:
                         let name = $1?.val;
                         match get_function(&name) {
                             None => Err(format!("unknown function with name '{name}'")),
-                            Some(func) => Expr::new_call(func, $2?)
+                            Some(func) => Expr::new_call(func, $2?.0)
                         }
                 }
 ;
 
-function_call_body -> Result<FunctionArgs, String>:
+// The flag tells whether the second argument is written with a unary `+`.
+function_call_body -> Result<(FunctionArgs, bool), String>:
                 LEFT_PAREN function_call_args RIGHT_PAREN { $2 }
-        |       LEFT_PAREN RIGHT_PAREN { Ok(FunctionArgs::empty_args()) }
+        |       LEFT_PAREN RIGHT_PAREN { Ok((FunctionArgs::empty_args(), false)) }
 ;
 
-function_call_args -> Result<FunctionArgs, String>:
-                function_call_args COMMA expr { Ok($1?.append_args($3?)) }
-        |       expr { Ok(FunctionArgs::new_args($1?)) }
+function_call_args -> Result<(FunctionArgs, bool), String>:
+                function_call_args COMMA expr
+                {
+                        let (args, mut unary_plus) = $1?;
+                        if args.args.len() == 1 {
+                                let comma = $2.map_err(|_| "expected comma".to_string())?;
+                                let arg = Span::new(comma.span().end(), $span.end());
+                                unary_plus = starts_with_plus($lexer.span_str(arg));
+                        }
+                        Ok((args.append_args($3?), unary_plus))
+                }
+        |       expr { Ok((FunctionArgs::new_args($1?), false)) }
         |       function_call_args COMMA { Err("trailing commas not allowed in function call args".into()) }
 ;
 
@@ -703,6 +724,7 @@ maybe_duration -> Result<Option<Duration>, String>:
 %%
 
 use std::time::Duration;
+use lrpar::Span;
 use crate::label::{Labels, Matcher, Matchers};
 use crate::parser::{AtModifier, BinModifier, Expr, FunctionArgs, LabelModifier, Offset, VectorMatchCardinality, VectorMatchFillValues};
 use crate::parser::ast::check_ast;
@@ -711,6 +733,15 @@ use crate::parser::lex::is_label;
 use crate::parser::production::{lexeme_to_string, lexeme_to_token, span_to_string};
 use crate::parser::token::{Token, T_IDENTIFIER};
 use crate::util::{parse_duration, parse_str_radix, unquote_string};
+
+/// Whether the first token of `source`, after blanks and comments, is `+`.
+fn starts_with_plus(source: &str) -> bool {
+    let mut rest = source.trim_start();
+    while rest.starts_with('#') {
+        rest = rest.split_once('\n').map_or("", |(_, r)| r).trim_start();
+    }
+    rest.starts_with('+')
+}
 
 fn update_optional_matching(
     modifier: Option<BinModifier>,

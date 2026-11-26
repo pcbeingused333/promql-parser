@@ -2929,6 +2929,16 @@ or
             err.contains("expected label selectors only, got vector selector instead"),
             "{err}"
         );
+        for query in [
+            r#"info(up, +{job="api"})"#,
+            "info(up, # comment\n +{job=\"api\"})",
+            r#"info(up, ++{job="api"} offset 5m)"#,
+            "info(up, +target_info)",
+        ] {
+            let err = crate::parser::parse(query).unwrap_err();
+            assert!(err.contains("expected label selectors only"), "{err}");
+        }
+        assert!(crate::parser::parse(r#"info(+up, {job="api"})"#).is_ok());
         let err = crate::parser::parse("info(up, sum(up))").unwrap_err();
         assert!(err.contains("expected label selectors only"), "{err}");
     }
